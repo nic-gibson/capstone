@@ -6,56 +6,83 @@ import warnings
 from collections import Counter
 
 import numpy as np
-from scipy.stats import norm
-from sklearn.gaussian_process.kernels import Matern, ConstantKernel, WhiteKernel
-from sklearn.gaussian_process import GaussianProcessRegressor
-from scipy.optimize import minimize
+import torch
+from botorch.acquisition.analytic import (
+    ExpectedImprovement,
+    PosteriorMean,
+    PosteriorStandardDeviation,
+    ProbabilityOfImprovement,
+    UpperConfidenceBound,
+)
+from botorch.fit import fit_gpytorch_mll
+from botorch.models import SingleTaskGP
+from botorch.models.transforms.input import Normalize
+from botorch.models.transforms.outcome import Standardize
+from botorch.optim import optimize_acqf
+from gpytorch.constraints import Interval
+from gpytorch.kernels import MaternKernel, ScaleKernel
+from gpytorch.likelihoods import GaussianLikelihood
+from gpytorch.mlls import ExactMarginalLogLikelihood
 
-def normalize(X, bounds):
-    bounds = np.asarray(bounds, dtype=float)
-    lo, hi = bounds[:, 0], bounds[:, 1]
-    return (np.asarray(X, dtype=float) - lo) / (hi - lo)
+_DTYPE = torch.double
+
+# BoTorch advises LogExpectedImprovement on every EI construction. EI is kept
+# deliberately (log-EI would change the surface the project's EI findings were
+# measured on), so this one advisory is silenced rather than repeated per call.
+warnings.filterwarnings("ignore", message="(?s).*LogExpectedImprovement.*")
+
+def _score(acq, X):
+    """Evaluate a BoTorch acquisition at each row of X, original units (numpy in, numpy out)."""
+    X_t = torch.as_tensor(np.atleast_2d(X), dtype=_DTYPE).unsqueeze(-2)  # (n, q=1, d)
+    with torch.no_grad():
+        return acq(X_t).detach().numpy().ravel()
 
 
-def denormalize(X_norm, bounds):
-    bounds = np.asarray(bounds, dtype=float)
-    lo, hi = bounds[:, 0], bounds[:, 1]
-    return np.asarray(X_norm, dtype=float) * (hi - lo) + lo
+def _make_acq(acquisition, gp, y_best=None, kappa=5.0, xi=0.01, maximize=True):
+    """Build the BoTorch analytic acquisition object for `acquisition`.
 
-def ucb_acquisition(X_norm, gp, kappa=5.0, maximize=True):
+    BoTorch's UCB takes `beta = kappa**2`; PI/EI take `best_f`, so the absolute
+    margin `xi` (raw y-units) is folded in as `best_f = y_best +/- xi`.
+    """
+    model = gp.model
+    if acquisition == "ucb":
+        return UpperConfidenceBound(model, beta=kappa ** 2, maximize=maximize)
+    if acquisition == "exploit":
+        return PosteriorMean(model, maximize=maximize)
+    if acquisition == "max_variance":
+        return PosteriorStandardDeviation(model, maximize=True)
+    best_f = y_best + xi if maximize else y_best - xi
+    cls = ProbabilityOfImprovement if acquisition == "pi" else ExpectedImprovement
+    return cls(model, best_f=best_f, maximize=maximize)
+
+
+def ucb_acquisition(X, gp, kappa=5.0, maximize=True):
     """
     Upper Confidence Bound. Exploration-heavy by default (large kappa).
     Returns higher values for points that should be evaluated next.
     """
-    mu, sigma = gp.predict(X_norm, return_std=True)
-    sigma = np.maximum(sigma, 1e-9)
-    if maximize:
-        return mu + kappa * sigma
-    else:
-        return -mu + kappa * sigma
+    return _score(_make_acq("ucb", gp, kappa=kappa, maximize=maximize), X)
 
 
-def max_variance_acquisition(X_norm, gp):
+def max_variance_acquisition(X, gp):
     """
     Pure exploration: score is just the predictive standard deviation.
     Ignores the predicted mean entirely.
     """
-    _, sigma = gp.predict(X_norm, return_std=True)
-    return sigma
+    return _score(_make_acq("max_variance", gp), X)
 
 
-def exploit_acquisition(X_norm, gp, maximize=True):
+def exploit_acquisition(X, gp, maximize=True):
     """
     Pure exploitation: score is just the predicted mean. Ignores
     uncertainty entirely -- the counterpart to `max_variance_acquisition`.
     Always pushes toward the GP's current best guess rather than toward
     unexplored regionsd.
     """
-    mu, _ = gp.predict(X_norm, return_std=True)
-    return mu if maximize else -mu
+    return _score(_make_acq("exploit", gp, maximize=maximize), X)
 
 
-def pi_acquisition(X_norm, gp, y_best, xi=0.01, maximize=True):
+def pi_acquisition(X, gp, y_best, xi=0.01, maximize=True):
     """
     Probability of Improvement. Returns the probability, under the GP's
     posterior, that a point beats the best observation so far by at
@@ -63,9 +90,9 @@ def pi_acquisition(X_norm, gp, y_best, xi=0.01, maximize=True):
 
     Parameters
     ----------
-    X_norm : np.ndarray
-        Normalised input points to score.
-    gp : fitted GaussianProcessRegressor
+    X : np.ndarray
+        Input points to score, in original units.
+    gp : fitted BoTorchGP (from fit_gp)
     y_best : float
         Best observed y value so far (max(y) if maximizing, min(y) if
         minimizing). 
@@ -79,24 +106,18 @@ def pi_acquisition(X_norm, gp, y_best, xi=0.01, maximize=True):
     scores : np.ndarray
         Probability of improvement at each point, in [0, 1].
     """
-    mu, sigma = gp.predict(X_norm, return_std=True)
-    sigma = np.maximum(sigma, 1e-9)
-    if maximize:
-        z = (mu - y_best - xi) / sigma
-    else:
-        z = (y_best - mu - xi) / sigma
-    return norm.cdf(z)
+    return _score(_make_acq("pi", gp, y_best=y_best, xi=xi, maximize=maximize), X)
 
 
-def ei_acquisition(X_norm, gp, y_best, xi=0.01, maximize=True):
+def ei_acquisition(X, gp, y_best, xi=0.01, maximize=True):
     """
     Expected Improvement. Balanced
 
     Parameters
     ----------
-    X_norm : np.ndarray
-        Normalised input points to score.
-    gp : fitted GaussianProcessRegressor
+    X : np.ndarray
+        Input points to score, in original units.
+    gp : fitted BoTorchGP (from fit_gp)
     y_best : float
         Best observed y value so far (max(y) if maximizing, min(y) if
         minimizing).
@@ -110,15 +131,9 @@ def ei_acquisition(X_norm, gp, y_best, xi=0.01, maximize=True):
     scores : np.ndarray
         Expected improvement at each point, in raw y-units (>= 0).
     """
-    mu, sigma = gp.predict(X_norm, return_std=True)
-    sigma = np.maximum(sigma, 1e-9)
-    if maximize:
-        imp = mu - y_best - xi
-    else:
-        imp = y_best - mu - xi
-    z = imp / sigma
-    ei = imp * norm.cdf(z) + sigma * norm.pdf(z)
-    return np.maximum(ei, 0.0)
+    return np.maximum(
+        _score(_make_acq("ei", gp, y_best=y_best, xi=xi, maximize=maximize), X), 0.0
+    )
 
 
 _ACQUISITIONS = {
@@ -212,6 +227,41 @@ def validate_bounds_consistency(X, bounds):
 
 
 
+def _maximize_acq(acq, bounds, n_restarts, random_state, fixed_features=None):
+    """Maximise a BoTorch acquisition over `bounds` (D, 2), original units, with
+    `optimize_acqf` (multi-start, gradient-based). `fixed_features` is
+    {axis: value} for axes held constant. Returns (x, value)."""
+    if random_state is not None:
+        torch.manual_seed(random_state)
+    bounds_t = torch.as_tensor(np.asarray(bounds, dtype=float), dtype=_DTYPE).T  # (2, D)
+    x, val = optimize_acqf(
+        acq, bounds=bounds_t, q=1, num_restarts=n_restarts, raw_samples=max(100, 20 * n_restarts),
+        fixed_features=fixed_features,
+    )
+    return x.detach().numpy().ravel(), float(val)
+
+
+def maximize_acquisition(
+    gp, bounds, acquisition="ucb", y_best=None, kappa=5.0, xi=0.01, maximize=True,
+    fixed_features=None, n_restarts=25, random_state=None,
+):
+    """
+    Maximise an acquisition on an ALREADY-FITTED `gp` (unlike
+    `generate_next_point`, which fits first), optionally holding axes fixed.
+
+    fixed_features : dict {axis: value in original units}, optional
+        Axes held at the given value while the rest are searched -- e.g. the
+        incumbent's coordinates on the flat axes.
+
+    Returns
+    -------
+    x_next : np.ndarray, shape (D,), original units
+    value : float, the acquisition value there
+    """
+    acq = _make_acq(acquisition, gp, y_best=y_best, kappa=kappa, xi=xi, maximize=maximize)
+    return _maximize_acq(acq, bounds, n_restarts, random_state, fixed_features)
+
+
 def generate_next_point(
     X,
     y,
@@ -260,7 +310,6 @@ def generate_next_point(
     if acquisition not in _ACQUISITIONS:
         raise ValueError(f"Unknown acquisition '{acquisition}'. Choose from {list(_ACQUISITIONS)}.")
 
-    rng = np.random.default_rng(random_state)
     bounds_arr = np.asarray(bounds, dtype=float)
     d = bounds_arr.shape[0]
 
@@ -269,34 +318,10 @@ def generate_next_point(
     gp_kwargs = gp_kwargs or {}
     gp = fit_gp(X, y, bounds_arr, random_state=random_state, **gp_kwargs)
 
-    # Build the kwargs each acquisition function actually accepts, then
-    # dispatch generically -- avoids a hardcoded if/else per acquisition
-    # that would need editing every time a new one is added.
-    if acquisition == "ucb":
-        acq_kwargs = {"kappa": kappa, "maximize": maximize}
-    elif acquisition == "exploit":
-        acq_kwargs = {"maximize": maximize}
-    elif acquisition in ("pi", "ei"):
-        y_arr = np.asarray(y, dtype=float).ravel()
-        y_best = y_arr.max() if maximize else y_arr.min()
-        acq_kwargs = {"y_best": y_best, "xi": xi, "maximize": maximize}
-    else:  # max_variance
-        acq_kwargs = {}
-
-    acq_fn = _ACQUISITIONS[acquisition]
-
-    def neg_acq(x_norm):
-        return -acq_fn(x_norm.reshape(1, -1), gp, **acq_kwargs)[0]
-
-    # Multi-start L-BFGS-B over the normalised unit hypercube [0, 1]^d.
-    best_x_norm, best_val = None, np.inf
-    starts = rng.uniform(0.0, 1.0, size=(n_restarts, d))
-    for x0 in starts:
-        res = minimize(neg_acq, x0, method="L-BFGS-B", bounds=[(0.0, 1.0)] * d)
-        if res.fun < best_val:
-            best_val, best_x_norm = res.fun, res.x
-
-    x_next = denormalize(best_x_norm, bounds_arr)
+    y_arr = np.asarray(y, dtype=float).ravel()
+    y_best = y_arr.max() if maximize else y_arr.min()
+    acq = _make_acq(acquisition, gp, y_best=y_best, kappa=kappa, xi=xi, maximize=maximize)
+    x_next, _ = _maximize_acq(acq, bounds_arr, n_restarts, random_state)
     return x_next, gp
 
 
@@ -327,19 +352,17 @@ def fit_gp(
     bounds : array-like, shape (D, 2)
         [(low, high), ...] per input dimension. Used to normalise inputs.
     alpha : float
-        Numerical jitter added to the kernel diagonal for stability. Keep
-        this small (1e-10 to 1e-6); it exists only to avoid numerical
-        issues when points are close together.
+        Accepted for compatibility and ignored -- GPyTorch adds its own
+        jitter when factorising the kernel.
     n_restarts_optimizer : int
-        Restarts for the GP's internal kernel hyperparameter optimisation.
-        Noisy data makes the marginal-likelihood surface itself noisier,
-        so more restarts (e.g. 15-20) reduces the risk of landing in a
-        bad local optimum.
+        Accepted for compatibility and ignored -- `fit_gpytorch_mll` does a
+        single L-BFGS fit from the initial hyperparameters (retrying only if
+        it fails), with no random restarts.
     random_state : int or None
     noise_level : float
         Initial guess for the observation noise variance, in normalised
         y-units. This is a starting point for optimisation, not a fixed
-        assumption -- sklearn will adjust it to fit the data via maximum
+        assumption -- the fit will adjust it to fit the data via maximum
         marginal likelihood. 
     noise_level_bounds : tuple
         (low, high) bounds the noise level is allowed to move within
@@ -358,7 +381,7 @@ def fit_gp(
 
     Returns
     -------
-    gp : fitted GaussianProcessRegressor
+    gp : BoTorchGP
     """
     X = np.atleast_2d(np.asarray(X, dtype=float))
     y = np.asarray(y, dtype=float).ravel()
@@ -367,39 +390,79 @@ def fit_gp(
     if X.shape[0] < 2:
         raise ValueError("Need at least 2 observations to fit a useful GP.")
 
-    X_norm = normalize(X, bounds)
+    if random_state is not None:
+        torch.manual_seed(random_state)
 
-    # Broadcast a scalar starting length-scale to one-per-dimension (ARD).
-    # If the caller already passed an array (e.g. from a previous fit,
-    # to warm-start), leave it as-is.
-    length_scale = np.atleast_1d(np.asarray(length_scale, dtype=float))
-    if length_scale.shape[0] == 1 and d > 1:
-        length_scale = np.full(d, length_scale[0])
+    bounds_arr = np.asarray(bounds, dtype=float)
+    train_X = torch.as_tensor(X, dtype=_DTYPE)
+    train_y = torch.as_tensor(y, dtype=_DTYPE).unsqueeze(-1)
 
-    kernel = (
-        ConstantKernel(1.0, (1e-2, 1e2))
-        * Matern(length_scale=length_scale, length_scale_bounds=length_scale_bounds, nu=nu)
-        + WhiteKernel(noise_level=noise_level, noise_level_bounds=noise_level_bounds)
+    # Same model as the old sklearn one -- ConstantKernel * Matern(ARD) + noise,
+    # y standardised internally -- with no priors, so it is plain maximum
+    # marginal likelihood. Hyperparameter constraints are Interval(lo, hi).
+    covar = ScaleKernel(
+        MaternKernel(nu=nu, ard_num_dims=d, lengthscale_constraint=Interval(*length_scale_bounds)),
+        outputscale_constraint=Interval(1e-2, 1e2),
     )
-
-    gp = GaussianProcessRegressor(
-        kernel=kernel,
-        alpha=alpha,
-        normalize_y=True,
-        n_restarts_optimizer=n_restarts_optimizer,
-        random_state=random_state,
+    likelihood = GaussianLikelihood(noise_constraint=Interval(*noise_level_bounds))
+    model = SingleTaskGP(
+        train_X, train_y, likelihood=likelihood, covar_module=covar,
+        outcome_transform=Standardize(m=1),
+        input_transform=Normalize(d, bounds=torch.as_tensor(bounds_arr, dtype=_DTYPE).T),
     )
-    gp.fit(X_norm, y)
-    return gp
+    covar.base_kernel.lengthscale = torch.as_tensor(
+        np.broadcast_to(np.asarray(length_scale, dtype=float), (d,)).copy(), dtype=_DTYPE
+    ).reshape(1, d)
+    covar.outputscale = 1.0
+    likelihood.noise = noise_level
+
+    fit_gpytorch_mll(ExactMarginalLogLikelihood(likelihood, model))
+    model.eval()
+    return BoTorchGP(model)
 
 
+class BoTorchGP:
+    """Thin wrapper around a fitted BoTorch `SingleTaskGP`.
+
+    Keeps the small surface the rest of the project uses: `predict` (numpy in,
+    numpy out, original input and y units -- `Standardize` is undone by BoTorch),
+    plus the fitted hyperparameters. The BoTorch model itself is `.model`.
+    """
+
+    def __init__(self, model):
+        self.model = model
+
+    def predict(self, X, return_std=False):
+        X_t = torch.as_tensor(np.atleast_2d(X), dtype=_DTYPE).unsqueeze(-2)  # (n, q=1, d)
+        with torch.no_grad():
+            post = self.model.posterior(X_t)
+        mu = post.mean.numpy().ravel()
+        if not return_std:
+            return mu
+        return mu, np.sqrt(np.maximum(post.variance.numpy().ravel(), 0.0))
+
+    @property
+    def length_scales(self):
+        return self.model.covar_module.base_kernel.lengthscale.detach().numpy().ravel().astype(float)
+
+    @property
+    def noise_level(self):
+        return float(self.model.likelihood.noise.detach().item())
+
+    @property
+    def outputscale(self):
+        return float(self.model.covar_module.outputscale.detach().item())
+
+    @property
+    def kernel_(self):
+        """Printable summary of the fitted kernel (standardised-y units)."""
+        ls = np.array2string(self.length_scales, precision=4, separator=", ")
+        return (f"{self.outputscale:.4g} * Matern(length_scale={ls}, nu="
+                f"{self.model.covar_module.base_kernel.nu}) + WhiteKernel(noise_level={self.noise_level:.4g})")
 
 
 def _extract_kernel_params(gp):
-    kernel = gp.kernel_
-    length_scale = np.mean(np.atleast_1d(kernel.k1.k2.length_scale))
-    noise_level = kernel.k2.noise_level
-    return float(length_scale), float(noise_level)
+    return float(np.mean(gp.length_scales)), gp.noise_level
 
 
 def _acq_dispatch(acquisition, gp, y_obs, kappa, xi, maximize):
@@ -424,7 +487,7 @@ def get_length_scales(gp):
     `fit_gp`). Shape (D,) regardless of whether the kernel ended up
     isotropic or anisotropic.
     """
-    return np.atleast_1d(gp.kernel_.k1.k2.length_scale).astype(float)
+    return gp.length_scales
 
 
 def loo_predictions(X, y, bounds, gp_kwargs=None):
@@ -467,8 +530,7 @@ def loo_predictions(X, y, bounds, gp_kwargs=None):
         mask[:] = True
         mask[i] = False
         gp_i = fit_gp(X[mask], y[mask], bounds_arr, **gp_kwargs)
-        x_i_norm = normalize(X[i:i + 1], bounds_arr)
-        mu, sigma = gp_i.predict(x_i_norm, return_std=True)
+        mu, sigma = gp_i.predict(X[i:i + 1], return_std=True)
         pred_mean[i], pred_std[i] = mu[0], sigma[0]
 
     return pred_mean, pred_std
@@ -592,20 +654,20 @@ def compute_iteration_diagnostics(
     domain_mean_std = np.full(n, np.nan)
 
     grids = np.meshgrid(*[np.linspace(0, 1, domain_grid_n) for _ in range(d)])
-    grid_norm = np.column_stack([g.ravel() for g in grids])
+    grid = bounds_arr[:, 0] + np.column_stack([g.ravel() for g in grids]) * (bounds_arr[:, 1] - bounds_arr[:, 0])
 
     for i in range(n_initial, n):
         X_prev, y_prev = X[:i], y[:i]
         gp = fit_gp(X_prev, y_prev, bounds_arr, **gp_kwargs)
 
-        x_i_norm = normalize(X[i:i + 1], bounds_arr)
-        mu, sigma = gp.predict(x_i_norm, return_std=True)
+        x_i = X[i:i + 1]
+        mu, sigma = gp.predict(x_i, return_std=True)
         pred_mean[i], pred_std[i] = mu[0], sigma[0]
 
         acq_fn, acq_kwargs = _acq_dispatch(acquisition, gp, y_prev, kappa, xi, maximize)
-        acq_value[i] = float(acq_fn(x_i_norm, gp, **acq_kwargs)[0])
+        acq_value[i] = float(acq_fn(x_i, gp, **acq_kwargs)[0])
 
-        _, grid_sigma = gp.predict(grid_norm, return_std=True)
+        _, grid_sigma = gp.predict(grid, return_std=True)
         domain_mean_std[i] = float(grid_sigma.mean())
 
         length_scale[i], noise_level[i] = _extract_kernel_params(gp)
@@ -740,25 +802,15 @@ def compare_xi_proposals(
     y_best = y.max() if maximize else y.min()
     incumbent = X[np.argmax(y)] if maximize else X[np.argmin(y)]
 
-    acq_fn = pi_acquisition if acquisition == "pi" else ei_acquisition
-    rng = np.random.default_rng(random_state)
-
     rows = []
     for xi in xi_values:
         acq_kwargs = {"y_best": y_best, "xi": xi, "maximize": maximize}
 
-        def neg_acq(x_norm, _kwargs=acq_kwargs):
-            return -acq_fn(x_norm.reshape(1, -1), gp, **_kwargs)[0]
+        acq = _make_acq(acquisition, gp, **acq_kwargs)
+        x_next, best_val = _maximize_acq(acq, bounds_arr, n_restarts, random_state)
+        best_val = -best_val
 
-        best_x_norm, best_val = None, np.inf
-        starts = rng.uniform(0.0, 1.0, size=(n_restarts, d))
-        for x0 in starts:
-            res = minimize(neg_acq, x0, method="L-BFGS-B", bounds=[(0.0, 1.0)] * d)
-            if res.fun < best_val:
-                best_val, best_x_norm = res.fun, res.x
-
-        x_next = denormalize(best_x_norm, bounds_arr)
-        pred_mean, pred_std = gp.predict(best_x_norm.reshape(1, -1), return_std=True)
+        pred_mean, pred_std = gp.predict(x_next.reshape(1, -1), return_std=True)
 
         rows.append({
             "xi": xi,
@@ -844,24 +896,15 @@ def compare_kappa_proposals(
     gp = fit_gp(X, y, bounds_arr, random_state=random_state, **gp_kwargs)
     incumbent = X[np.argmax(y)] if maximize else X[np.argmin(y)]
 
-    rng = np.random.default_rng(random_state)
-
     rows = []
     for kappa in kappa_values:
         acq_kwargs = {"kappa": kappa, "maximize": maximize}
 
-        def neg_acq(x_norm, _kwargs=acq_kwargs):
-            return -ucb_acquisition(x_norm.reshape(1, -1), gp, **_kwargs)[0]
+        acq = _make_acq("ucb", gp, **acq_kwargs)
+        x_next, best_val = _maximize_acq(acq, bounds_arr, n_restarts, random_state)
+        best_val = -best_val
 
-        best_x_norm, best_val = None, np.inf
-        starts = rng.uniform(0.0, 1.0, size=(n_restarts, d))
-        for x0 in starts:
-            res = minimize(neg_acq, x0, method="L-BFGS-B", bounds=[(0.0, 1.0)] * d)
-            if res.fun < best_val:
-                best_val, best_x_norm = res.fun, res.x
-
-        x_next = denormalize(best_x_norm, bounds_arr)
-        pred_mean, pred_std = gp.predict(best_x_norm.reshape(1, -1), return_std=True)
+        pred_mean, pred_std = gp.predict(x_next.reshape(1, -1), return_std=True)
 
         rows.append({
             "kappa": kappa,
@@ -967,7 +1010,6 @@ def backtest_acquisitions(
         X_cand, y_cand = X[cand_idx], y[cand_idx]
 
         gp = fit_gp(X_seed, y_seed, bounds_arr, random_state=random_state, **gp_kwargs)
-        X_cand_norm = normalize(X_cand, bounds_arr)
         best_cand_y = y_cand.max() if maximize else y_cand.min()
 
         for cfg in configs:
@@ -983,7 +1025,7 @@ def backtest_acquisitions(
             else:  # max_variance
                 acq_kwargs = {}
 
-            scores = acq_fn(X_cand_norm, gp, **acq_kwargs)
+            scores = acq_fn(X_cand, gp, **acq_kwargs)
             pick_idx = np.argmax(scores)
             picked_y = float(y_cand[pick_idx])
             regret = (best_cand_y - picked_y) if maximize else (picked_y - best_cand_y)
@@ -1038,7 +1080,7 @@ def _summarise(w):
 def fitting(label):
     """Hold back warnings raised while fitting, then report them deduplicated.
 
-    Every GP fit can raise a burst of sklearn ConvergenceWarnings reporting a
+    Every GP fit can raise a burst of optimiser warnings reporting a
     hyperparameter pinned at one of its bounds. Those are worth keeping -- a
     pinned length-scale means the GP considers that axis close to irrelevant,
     which is real evidence (see `get_length_scales`) -- but they go to stderr,

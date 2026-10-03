@@ -23,7 +23,7 @@ Usage
 import numpy as np
 import matplotlib.pyplot as plt
 
-from bayes_tools import normalize, from_scaled_units
+from bayes_tools import from_scaled_units
 
 
 def _check_dim(bounds, expected):
@@ -58,8 +58,8 @@ def plot_1d_bo(
     ----------
     X, y : observed data, shapes (n, 1) and (n,)
     bounds : array-like, shape (1, 2)
-    gp : fitted GaussianProcessRegressor (from bayes_tools.fit_gp)
-    acquisition_fn : callable(X_norm, gp, **acq_kwargs) -> scores
+    gp : fitted BoTorchGP (from bayes_tools.fit_gp)
+    acquisition_fn : callable(X, gp, **acq_kwargs) -> scores
         e.g. bayes_tools.ucb_acquisition or max_variance_acquisition
     x_next : array-like, shape (1,)
         Proposed next point, in original (unnormalised) units.
@@ -93,10 +93,9 @@ def plot_1d_bo(
     x_next = np.asarray(x_next, dtype=float).ravel()
 
     x_grid = np.linspace(bounds[0, 0], bounds[0, 1], n_grid).reshape(-1, 1)
-    x_grid_norm = normalize(x_grid, bounds)
 
-    mu, sigma = gp.predict(x_grid_norm, return_std=True)
-    acq_vals = acquisition_fn(x_grid_norm, gp, **acq_kwargs)
+    mu, sigma = gp.predict(x_grid, return_std=True)
+    acq_vals = acquisition_fn(x_grid, gp, **acq_kwargs)
 
     if y_scale is not None:
         mu = from_scaled_units(mu, y_scale)
@@ -167,8 +166,8 @@ def plot_2d_bo(
     ----------
     X, y : observed data, shapes (n, 2) and (n,)
     bounds : array-like, shape (2, 2)
-    gp : fitted GaussianProcessRegressor (from bayes_tools.fit_gp)
-    acquisition_fn : callable(X_norm, gp, **acq_kwargs) -> scores
+    gp : fitted BoTorchGP (from bayes_tools.fit_gp)
+    acquisition_fn : callable(X, gp, **acq_kwargs) -> scores
     x_next : array-like, shape (2,)
         Proposed next point, in original (unnormalised) units.
     acq_kwargs : dict, optional
@@ -201,14 +200,13 @@ def plot_2d_bo(
     x2 = np.linspace(bounds[1, 0], bounds[1, 1], n_grid)
     X1, X2 = np.meshgrid(x1, x2)
     grid = np.column_stack([X1.ravel(), X2.ravel()])
-    grid_norm = normalize(grid, bounds)
 
-    mu, sigma = gp.predict(grid_norm, return_std=True)
+    mu, sigma = gp.predict(grid, return_std=True)
     mu_plot = from_scaled_units(mu, y_scale) if y_scale is not None else mu
     y_plot = from_scaled_units(y, y_scale) if y_scale is not None else y
     mu_plot = mu_plot.reshape(X1.shape)
     sigma = sigma.reshape(X1.shape)
-    acq = acquisition_fn(grid_norm, gp, **acq_kwargs).reshape(X1.shape)
+    acq = acquisition_fn(grid, gp, **acq_kwargs).reshape(X1.shape)
 
     fig, axes = plt.subplots(1, 3, figsize=figsize)
     mean_title = "GP mean" if y_scale is None else "GP mean (real units)"
@@ -494,8 +492,8 @@ def plot_nd_slices(
     ----------
     X, y : observed data, shapes (n, D) and (n,)
     bounds : array-like, shape (D, 2)
-    gp : fitted GaussianProcessRegressor
-    acquisition_fn : callable(X_norm, gp, **acq_kwargs) -> scores
+    gp : fitted BoTorchGP
+    acquisition_fn : callable(X, gp, **acq_kwargs) -> scores
     x_next : array-like, shape (D,)
         Proposed next point -- marked with a red dashed line on each slice.
     center : array-like, shape (D,), optional
@@ -551,10 +549,9 @@ def plot_nd_slices(
         grid_vals = np.linspace(bounds[dim, 0], bounds[dim, 1], n_grid)
         grid = np.tile(center, (n_grid, 1))
         grid[:, dim] = grid_vals
-        grid_norm = normalize(grid, bounds)
 
-        mu, sigma = gp.predict(grid_norm, return_std=True)
-        acq_vals = acquisition_fn(grid_norm, gp, **acq_kwargs)
+        mu, sigma = gp.predict(grid, return_std=True)
+        acq_vals = acquisition_fn(grid, gp, **acq_kwargs)
         if y_scale is not None:
             mu = from_scaled_units(mu, y_scale)
             sigma = from_scaled_units(sigma, y_scale)
@@ -801,7 +798,7 @@ def plot_xi_sensitivity(
     xi_rows : list of dict
         Output of bayes_tools.compare_xi_proposals -- one row per xi,
         each with at least "xi" and "x_next".
-    acquisition_fn : callable(X_norm, gp, y_best, xi, maximize) -> scores
+    acquisition_fn : callable(X, gp, y_best, xi, maximize) -> scores
         bayes_tools.pi_acquisition or bayes_tools.ei_acquisition.
     center : array-like, shape (D,), optional
         Point to hold fixed while slicing. Defaults to the best observed
@@ -844,16 +841,15 @@ def plot_xi_sensitivity(
         grid_vals = np.linspace(bounds[dim, 0], bounds[dim, 1], n_grid)
         grid = np.tile(center, (n_grid, 1))
         grid[:, dim] = grid_vals
-        grid_norm = normalize(grid, bounds)
 
-        mu, sigma = gp.predict(grid_norm, return_std=True)
+        mu, sigma = gp.predict(grid, return_std=True)
         ax_acq = ax.twinx()
         ax.plot(grid_vals, mu, "b-", lw=1.6, zorder=3)
         ax.fill_between(grid_vals, mu - 1.96 * sigma, mu + 1.96 * sigma,
                          alpha=0.15, color="blue", zorder=2)
 
         for row, color in zip(xi_rows, colors):
-            acq_vals = acquisition_fn(grid_norm, gp, y_best=y_best, xi=row["xi"], maximize=maximize)
+            acq_vals = acquisition_fn(grid, gp, y_best=y_best, xi=row["xi"], maximize=maximize)
             ax_acq.plot(grid_vals, acq_vals, color=color, lw=1.3, alpha=0.85, zorder=1)
             ax_acq.axvline(row["x_next"][dim], color=color, ls="--", lw=1.1, alpha=0.8, zorder=4)
 
@@ -902,7 +898,7 @@ def plot_kappa_sensitivity(
     kappa_rows : list of dict
         Output of bayes_tools.compare_kappa_proposals -- one row per
         kappa, each with at least "kappa" and "x_next".
-    acquisition_fn : callable(X_norm, gp, kappa, maximize) -> scores
+    acquisition_fn : callable(X, gp, kappa, maximize) -> scores
         bayes_tools.ucb_acquisition.
     center : array-like, shape (D,), optional
         Point to hold fixed while slicing. Defaults to the best observed
@@ -944,16 +940,15 @@ def plot_kappa_sensitivity(
         grid_vals = np.linspace(bounds[dim, 0], bounds[dim, 1], n_grid)
         grid = np.tile(center, (n_grid, 1))
         grid[:, dim] = grid_vals
-        grid_norm = normalize(grid, bounds)
 
-        mu, sigma = gp.predict(grid_norm, return_std=True)
+        mu, sigma = gp.predict(grid, return_std=True)
         ax_acq = ax.twinx()
         ax.plot(grid_vals, mu, "b-", lw=1.6, zorder=3)
         ax.fill_between(grid_vals, mu - 1.96 * sigma, mu + 1.96 * sigma,
                          alpha=0.15, color="blue", zorder=2)
 
         for row, color in zip(kappa_rows, colors):
-            acq_vals = acquisition_fn(grid_norm, gp, kappa=row["kappa"], maximize=maximize)
+            acq_vals = acquisition_fn(grid, gp, kappa=row["kappa"], maximize=maximize)
             ax_acq.plot(grid_vals, acq_vals, color=color, lw=1.3, alpha=0.85, zorder=1)
             ax_acq.axvline(row["x_next"][dim], color=color, ls="--", lw=1.1, alpha=0.8, zorder=4)
 
