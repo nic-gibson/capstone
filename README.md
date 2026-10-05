@@ -115,3 +115,9 @@ Modified my approach to storing weekly data and added the weekly_data directory.
 * Function 6: max_variance kept. The proposal is [1, 0, 1, 0, 1]. The notebook's header text is stale.
 * Function 7: x1 released, with its length-scale at 2.14. Only x2 stays held. The proposal sits on the x0 lower bound, which is expected for a monotone axis.
 * Function 8: Notebook code unchanged. kappa stays at 0.5 with a thin predicted gain. x7 is still held and flagged as confounded.
+
+## Week 7 Summary
+
+* Function 1: Unclear if the acquisition function has locked onto a local maximum. Exploring further into the volume.
+* Function 2:
+* Function 3: KAPPA set to 0.25, since only kappa ≤ 0.5 predicts a gain and 0.25 has the wider margin; EI and PI were tried and no better. All three length-scales are now live, so the x2-only search is stale but not yet removed.
