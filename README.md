@@ -19,14 +19,12 @@ At the starting point, we received a certain number of inputs to and outputs fro
 | 3 | 3 | 15 | 
 | 4 | 4 | 30 | 
 | 5 | 4 | 20 |
-| 6 | 5 | 20 |
-| 7 | 6 | 30 |
-| 8 | 8 | 40 |
+| 6 | 5 | 20 |"settled" 
 
 
 ## Challenge Objectives
 
-This is a maximisation problem so the objective is to maximise each of the 8 hidden functions. The task is constrained by the lack of information on the nature of the functions. The task starts with a certain number of initial points supplied and, each week, the y value from a proposed Xn values can be requested - once per week. Each function may have entirely different features and some may be much more noisy than others. In the higher order functions (6, 7 and 8) the provided set of initial values provides a very small proportion of the total volume of the problem space. The only known constraint on the Xn values is that they are all between 0.0 and 1.0 
+This is a maximisation problem so the objective is to maximise each of the 8 hidde"settled" 
 
 
 ## Technical Approach 
@@ -118,6 +116,13 @@ Modified my approach to storing weekly data and added the weekly_data directory.
 
 ## Week 7 Summary
 
+Migrated codebase to BoTorch - allowed me to remove a lot of custom code. 
+
 * Function 1: Unclear if the acquisition function has locked onto a local maximum. Exploring further into the volume.
-* Function 2:
+* Function 2: Switched from ucb with KAPPA=1.0 to exploit (KAPPA=0.0). Every kappa up to 1 proposes the same x0 (within 0.0003) and none predicts a gain, so 0 loses least. Exploit also beats kappa=1 in the backtest.
 * Function 3: KAPPA set to 0.25, since only kappa ≤ 0.5 predicts a gain and 0.25 has the wider margin; EI and PI were tried and no better. All three length-scales are now live, so the x2-only search is stale but not yet removed.
+* Function 4: exploit unchanged, as only kappa <= 0.25 predicts a gain. The last result (0.440) fell below the 0.549 incumbent and the GP is overconfident near the peak, so it looks converged.
+* Function 5: The week-7 probe (x1 = 0) returned 1623 against the 2917 incumbent, so x1 matters while x0 is flat. Held axes are now chosen by GP mean-variation rather than length-scale, so only x0 is held, and every kappa proposes [0.224189, 1, 1, 1].
+* Function 6: Switched from max_variance back to ucb with KAPPA=0.25. The two corner probes returned -2.308 and -2.883, the worst values on record, so there is no second peak there. With them in the fit every kappa up to 0.75 predicts a gain again. 0.25 was chosen over 0.75 because week 5 missed its prediction by about the size of the smaller gains.
+* Function 7: Week 7 returned 1.829, a new incumbent and a 14 sigma surprise. x1's length-scale came off the pin (10.0 to 0.61), so my earlier decision verdict on x1 was wrong. Only x2 is held now, and KAPPA rose to 1.0, the largest kappa with a predicted gain.
+* Function 8: KAPPA lowered from 0.5 to 0.25. Predicted gains have shrunk each week and week 7 came in 0.017 below the incumbent, and the backtest puts kappa=0.5 2.8 s.e. behind exploit. x4's length-scale is pinned again, so x4 is held alongside x7.
