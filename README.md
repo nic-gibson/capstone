@@ -19,12 +19,12 @@ At the starting point, we received a certain number of inputs to and outputs fro
 | 3 | 3 | 15 | 
 | 4 | 4 | 30 | 
 | 5 | 4 | 20 |
-| 6 | 5 | 20 |"settled" 
+| 6 | 5 | 20 |
 
 
 ## Challenge Objectives
 
-This is a maximisation problem so the objective is to maximise each of the 8 hidde"settled" 
+This is a maximisation problem so the objective is to maximise each of the 8 hidden functions.
 
 
 ## Technical Approach 
@@ -126,3 +126,14 @@ Migrated codebase to BoTorch - allowed me to remove a lot of custom code.
 * Function 6: Switched from max_variance back to ucb with KAPPA=0.25. The two corner probes returned -2.308 and -2.883, the worst values on record, so there is no second peak there. With them in the fit every kappa up to 0.75 predicts a gain again. 0.25 was chosen over 0.75 because week 5 missed its prediction by about the size of the smaller gains.
 * Function 7: Week 7 returned 1.829, a new incumbent and a 14 sigma surprise. x1's length-scale came off the pin (10.0 to 0.61), so my earlier decision verdict on x1 was wrong. Only x2 is held now, and KAPPA rose to 1.0, the largest kappa with a predicted gain.
 * Function 8: KAPPA lowered from 0.5 to 0.25. Predicted gains have shrunk each week and week 7 came in 0.017 below the incumbent, and the backtest puts kappa=0.5 2.8 s.e. behind exploit. x4's length-scale is pinned again, so x4 is held alongside x7.
+
+## Week 8 Summary
+
+* Function 1: Week 8 returned y = +1.82, about 60x the previous best, and the new incumbent. The mode switch is still at 2.6→2.7, so KAPPA dropped from 2.5 to 2.0 for margin. The proposal is [0.632158, 0.596840]. The planned ring probe was never submitted and needs re-centring on the new incumbent.
+* Function 2: The exploit proposal repeated last week's point exactly, and the five best points all share x1 = 0.926564, a frozen-axis confound. Replaced it with a one-axis x1 probe: x0 held at 0.705426, x1 moved to 0.337. The GP is flat along x1 and predicts 0.619 ± 0.028.
+* Function 3: Week 8 returned -0.0185, below the incumbent. No axis is pinned, so the one-axis search was dropped and the proposal is the unconstrained ucb point at KAPPA=0.25, [0.492075, 0.748332, 0.453624]. It predicts a gain of +0.024, where the restricted search predicted a loss.
+* Function 4: Week 8 returned 0.290, the second exploit step in a row below the 0.549 incumbent. Replaced exploit with a one-axis x2 probe: x2 moves from 0.354 to 0.358, the peak of a parabola through weeks 4-6. The GP predicts 0.454 there and the parabola 0.555, so the result separates them.
+* Function 5: Moving x1 to 1 returned 4451.7, a new incumbent. Every kappa then proposes the incumbent itself, so this week is a one-axis x0 probe at [1, 1, 1, 1]. x0 = 1 has never been tested, and the GP predicts 4457.6 ± 88.
+* Function 6: Week 8 returned -0.195, a new best. No change. The proposal moves x2 to the 1.0 edge, but holding x2 at the incumbent turns the predicted gain of +0.067 into a loss of -0.018, so the edge proposal stands.
+* Function 7: Week 8 returned 1.266, below the 1.829 incumbent. KAPPA dropped from 1.0 to 0.5, the largest kappa that still predicts a gain (+0.012).
+* Function 8: No change needed. Week 8 returned 9.9966, a new best by 0.001, and kappa=0.25 is still the largest with a predicted gain. x7 is still frozen, but freeing it adds only +0.001 of predicted gain, so it is not tested yet.
