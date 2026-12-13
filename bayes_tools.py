@@ -25,17 +25,55 @@ from gpytorch.likelihoods import GaussianLikelihood
 from gpytorch.mlls import ExactMarginalLogLikelihood
 
 _DTYPE = torch.double
+_DEVICE = torch.device("cpu")
+
+
+def use_cuda(enable=True, verbose=True):
+    """Run GP fitting and acquisition on the GPU when one is available.
+
+    Call once, near the top of a notebook. Falls back to the CPU when
+    `torch.cuda.is_available()` is False (or `enable=False`), so a notebook
+    runs unchanged on a machine without a GPU. ROCm builds of PyTorch expose
+    AMD GPUs through the same `torch.cuda` API. Numpy in and out is unchanged;
+    only where the tensors live moves.
+
+    Returns the torch.device now in use.
+    """
+    global _DEVICE
+    _DEVICE = torch.device("cuda" if enable and torch.cuda.is_available() else "cpu")
+    if verbose:
+        if _DEVICE.type == "cuda":
+            backend = f"ROCm {torch.version.hip}" if torch.version.hip else f"CUDA {torch.version.cuda}"
+            print(f"bayes_tools: using GPU {torch.cuda.get_device_name(_DEVICE)} ({backend})")
+        else:
+            print("bayes_tools: using CPU" + (" (no CUDA device available)" if enable else ""))
+    return _DEVICE
+
+
+def _tensor(a):
+    """numpy -> float64 tensor on the current device."""
+    return torch.as_tensor(np.asarray(a, dtype=float), dtype=_DTYPE, device=_DEVICE)
 
 # BoTorch advises LogExpectedImprovement on every EI construction. EI is kept
 # deliberately (log-EI would change the surface the project's EI findings were
 # measured on), so this one advisory is silenced rather than repeated per call.
 warnings.filterwarnings("ignore", message="(?s).*LogExpectedImprovement.*")
 
+# Rows evaluated per batch in _score and BoTorchGP.predict. Large grids (e.g.
+# compute_iteration_diagnostics' 40**4 = 2.6M points) otherwise allocate GBs
+# in one go, which exhausts GPU memory.
+_CHUNK = 50_000
+
+
 def _score(acq, X):
     """Evaluate a BoTorch acquisition at each row of X, original units (numpy in, numpy out)."""
-    X_t = torch.as_tensor(np.atleast_2d(X), dtype=_DTYPE).unsqueeze(-2)  # (n, q=1, d)
+    X = np.atleast_2d(X)
+    out = []
     with torch.no_grad():
-        return acq(X_t).detach().numpy().ravel()
+        for i in range(0, len(X), _CHUNK):
+            X_t = _tensor(X[i:i + _CHUNK]).unsqueeze(-2)  # (n, q=1, d)
+            out.append(acq(X_t).detach().cpu().numpy().ravel())
+    return np.concatenate(out)
 
 
 def _make_acq(acquisition, gp, y_best=None, kappa=5.0, xi=0.01, maximize=True):
@@ -233,12 +271,12 @@ def _maximize_acq(acq, bounds, n_restarts, random_state, fixed_features=None):
     {axis: value} for axes held constant. Returns (x, value)."""
     if random_state is not None:
         torch.manual_seed(random_state)
-    bounds_t = torch.as_tensor(np.asarray(bounds, dtype=float), dtype=_DTYPE).T  # (2, D)
+    bounds_t = _tensor(bounds).T  # (2, D)
     x, val = optimize_acqf(
         acq, bounds=bounds_t, q=1, num_restarts=n_restarts, raw_samples=max(100, 20 * n_restarts),
         fixed_features=fixed_features,
     )
-    return x.detach().numpy().ravel(), float(val)
+    return x.detach().cpu().numpy().ravel(), float(val)
 
 
 def maximize_acquisition(
@@ -394,8 +432,8 @@ def fit_gp(
         torch.manual_seed(random_state)
 
     bounds_arr = np.asarray(bounds, dtype=float)
-    train_X = torch.as_tensor(X, dtype=_DTYPE)
-    train_y = torch.as_tensor(y, dtype=_DTYPE).unsqueeze(-1)
+    train_X = _tensor(X)
+    train_y = _tensor(y).unsqueeze(-1)
 
     # Same model as the old sklearn one -- ConstantKernel * Matern(ARD) + noise,
     # y standardised internally -- with no priors, so it is plain maximum
@@ -408,10 +446,10 @@ def fit_gp(
     model = SingleTaskGP(
         train_X, train_y, likelihood=likelihood, covar_module=covar,
         outcome_transform=Standardize(m=1),
-        input_transform=Normalize(d, bounds=torch.as_tensor(bounds_arr, dtype=_DTYPE).T),
-    )
-    covar.base_kernel.lengthscale = torch.as_tensor(
-        np.broadcast_to(np.asarray(length_scale, dtype=float), (d,)).copy(), dtype=_DTYPE
+        input_transform=Normalize(d, bounds=_tensor(bounds_arr).T),
+    ).to(_DEVICE)  # the kernel and likelihood are built on the CPU
+    covar.base_kernel.lengthscale = _tensor(
+        np.broadcast_to(np.asarray(length_scale, dtype=float), (d,)).copy()
     ).reshape(1, d)
     covar.outputscale = 1.0
     likelihood.noise = noise_level
@@ -433,17 +471,22 @@ class BoTorchGP:
         self.model = model
 
     def predict(self, X, return_std=False):
-        X_t = torch.as_tensor(np.atleast_2d(X), dtype=_DTYPE).unsqueeze(-2)  # (n, q=1, d)
+        X = np.atleast_2d(X)
+        mu, var = [], []
         with torch.no_grad():
-            post = self.model.posterior(X_t)
-        mu = post.mean.numpy().ravel()
+            for i in range(0, len(X), _CHUNK):
+                post = self.model.posterior(_tensor(X[i:i + _CHUNK]).unsqueeze(-2))  # (n, q=1, d)
+                mu.append(post.mean.cpu().numpy().ravel())
+                if return_std:
+                    var.append(post.variance.cpu().numpy().ravel())
+        mu = np.concatenate(mu)
         if not return_std:
             return mu
-        return mu, np.sqrt(np.maximum(post.variance.numpy().ravel(), 0.0))
+        return mu, np.sqrt(np.maximum(np.concatenate(var), 0.0))
 
     @property
     def length_scales(self):
-        return self.model.covar_module.base_kernel.lengthscale.detach().numpy().ravel().astype(float)
+        return self.model.covar_module.base_kernel.lengthscale.detach().cpu().numpy().ravel().astype(float)
 
     @property
     def noise_level(self):

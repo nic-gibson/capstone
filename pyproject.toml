@@ -1,0 +1,33 @@
+[project]
+name = "capstone"
+version = "0.1.0"
+requires-python = ">=3.13"
+dependencies = [
+    "botorch>=0.12",
+    "gpytorch>=1.13",
+    "matplotlib>=3.10",
+    "numpy>=2.4",
+    "scikit-learn>=1.9",
+    "scipy>=1.17",
+    "torch>=2.11",
+    "triton-rocm"
+]
+
+[dependency-groups]
+dev = [
+    "ipykernel>=7.4.0",
+    "jupyterlab>=4.6.7",
+]
+
+[tool.uv]
+environments = ["sys_platform == 'linux'"]
+
+[tool.uv.sources]
+torch = { index = "pytorch-rocm" }
+torchvision = { index = "pytorch-rocm" }
+triton-rocm = { index = "pytorch-rocm" }
+
+[[tool.uv.index]]
+name = "pytorch-rocm"
+url = "https://download.pytorch.org/whl/rocm7.2"
+explicit = true
