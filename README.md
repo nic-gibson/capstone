@@ -20,12 +20,12 @@ At the starting point, we received a certain number of inputs to and outputs fro
 | 4 | 4 | 30 | 
 | 5 | 4 | 20 |
 | 6 | 5 | 20 |
-
+| 7 |	6 |	30 |
+| 8 |	8 |	40 |
 
 ## Challenge Objectives
 
-This is a maximisation problem so the objective is to maximise each of the 8 hidden functions.
-
+This is a maximisation problem so the objective is to maximise each of the 8 hidden functions. The task is constrained by the lack of information on the nature of the functions. The task starts with a certain number of initial points supplied and, each week, the y value from a proposed Xn values can be requested - once per week. Each function may have entirely different features and some may be much more noisy than others. In the higher order functions (6, 7 and 8) the provided set of initial values provides a very small proportion of the total volume of the problem space. The only known constraint on the Xn values is that they are all between 0.0 and 1.0
 
 ## Technical Approach 
 
