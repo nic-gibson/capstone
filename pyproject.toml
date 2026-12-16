@@ -5,12 +5,13 @@ requires-python = ">=3.13"
 dependencies = [
     "botorch>=0.12",
     "gpytorch>=1.13",
+    "kaggle>=2.2.5",
     "matplotlib>=3.10",
     "numpy>=2.4",
     "scikit-learn>=1.9",
     "scipy>=1.17",
     "torch>=2.11",
-    "triton-rocm"
+    "triton-rocm",
 ]
 
 [dependency-groups]
