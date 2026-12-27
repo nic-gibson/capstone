@@ -493,6 +493,23 @@ class BoTorchGP:
         return float(self.model.likelihood.noise.detach().item())
 
     @property
+    def noise_std(self):
+        """Fitted observation-noise std in the units of the y the GP was fit on.
+
+        `noise_level` is a variance in standardised y-units; this undoes the
+        `Standardize` outcome transform.
+        """
+        y_std = float(self.model.outcome_transform.stdvs.detach().item())
+        return float(np.sqrt(self.noise_level)) * y_std
+
+    @property
+    def noise_at_lower_bound(self):
+        """True when the noise sits on its constraint's floor: the fit could not
+        tell noise from zero, so `noise_std` is a floor, not a measurement."""
+        lo = float(self.model.likelihood.noise_covar.raw_noise_constraint.lower_bound.item())
+        return self.noise_level <= lo * 1.01
+
+    @property
     def outputscale(self):
         return float(self.model.covar_module.outputscale.detach().item())
 

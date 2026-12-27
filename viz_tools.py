@@ -1009,3 +1009,185 @@ def plot_acquisition_backtest(results, figsize=(8, 5)):
     ax.grid(alpha=0.3, axis="y")
     plt.tight_layout()
     return fig
+
+
+def _noise_note(gp, unit=""):
+    """One-line description of the fitted noise, flagging a floored estimate."""
+    note = f"noise std {gp.noise_std:.3g}{' ' + unit if unit else ''}"
+    if gp.noise_at_lower_bound:
+        note += " (at the fit's lower bound: noise not detectable, so this is a floor)"
+    return note
+
+
+def plot_noise_band(
+    X, y, bounds, gp, center=None, y_best=None, window=10.0, dims=None, n_grid=200,
+    maximize=True, ncols=4, obs_tol_frac=0.1, ylabel="y", figsize=None,
+):
+    """
+    How much of what the GP sees is noise? One 1D slice per dimension through
+    `center` (default: the incumbent), each with two bands:
+
+    - dark blue: 95% band for the underlying function, mu +/- 1.96 sigma_f.
+      This is the band `plot_nd_slices` draws.
+    - light orange: 95% band for a NEW MEASUREMENT,
+      mu +/- 1.96 sqrt(sigma_f^2 + sigma_n^2), where sigma_n is the GP's
+      fitted noise std. This is the range a real evaluation could return.
+
+    The dashed line is the incumbent's measured y, shaded +/- 1.96 sigma_n:
+    the range a re-measurement of the incumbent itself could return. Where the
+    orange band overlaps that shading, one evaluation cannot tell a gain from
+    noise.
+
+    Parameters
+    ----------
+    X, y : the data the GP was fit on, in the same units (pass `log10|y|`
+        for function 1, and the modelling set where points are excluded).
+    bounds : array-like, shape (D, 2)
+    gp : fitted BoTorchGP
+    center, dims, n_grid, ncols, obs_tol_frac : as for `plot_nd_slices`.
+    y_best : the incumbent's value, in the GP's units. Defaults to the best
+        of `y`; pass it when the incumbent is not the best of the target
+        (function 1: max y need not be max log10|y|).
+    window : the vertical axis shows y_best +/- `window` noise std, so the
+        noise is visible next to how fast the GP mean falls away from the
+        incumbent. A curve leaving the panel has dropped by more than that.
+        None shows the full range, where the noise is usually too small to see.
+        Ignored when the noise is at the fit's lower bound: a window that many
+        floor-sized std wide shows nothing.
+    ylabel : label for the y axis, e.g. "log10|y|".
+
+    Returns
+    -------
+    fig : matplotlib Figure
+    """
+    bounds = np.asarray(bounds, dtype=float)
+    d = bounds.shape[0]
+    X = np.atleast_2d(np.asarray(X, dtype=float))
+    y = np.asarray(y, dtype=float).ravel()
+    i_best = int(np.argmax(y)) if maximize else int(np.argmin(y))
+    if y_best is None:
+        y_best = y[i_best]
+    if center is None:
+        center = X[i_best]
+    center = np.asarray(center, dtype=float).ravel()
+    if dims is None:
+        dims = list(range(d))
+
+    sigma_n = gp.noise_std
+
+    n_panels = len(dims)
+    ncols = max(1, min(ncols, n_panels))
+    nrows = int(np.ceil(n_panels / ncols))
+    if figsize is None:
+        figsize = (4 * ncols, 3.2 * nrows + 0.6)
+    fig, axes = plt.subplots(nrows, ncols, figsize=figsize, squeeze=False)
+    axes_flat = axes.ravel()
+
+    for ax, dim in zip(axes_flat, dims):
+        grid_vals = np.linspace(bounds[dim, 0], bounds[dim, 1], n_grid)
+        grid = np.tile(center, (n_grid, 1))
+        grid[:, dim] = grid_vals
+        mu, sigma_f = gp.predict(grid, return_std=True)
+        sigma_y = np.sqrt(sigma_f ** 2 + sigma_n ** 2)
+
+        ax.fill_between(grid_vals, mu - 1.96 * sigma_y, mu + 1.96 * sigma_y,
+                        color="tab:orange", alpha=0.25, lw=0, label="new measurement (95%)")
+        ax.fill_between(grid_vals, mu - 1.96 * sigma_f, mu + 1.96 * sigma_f,
+                        color="tab:blue", alpha=0.35, lw=0, label="underlying function (95%)")
+        ax.plot(grid_vals, mu, color="tab:blue", lw=1.8)
+
+        ax.axhspan(y_best - 1.96 * sigma_n, y_best + 1.96 * sigma_n,
+                   color="grey", alpha=0.15, lw=0)
+        ax.axhline(y_best, color="black", ls="--", lw=1, label="incumbent ± noise (95%)")
+        ax.axvline(center[dim], color="black", ls=":", lw=1)
+
+        # Observations close to this slice in every other dimension only.
+        other = [i for i in range(d) if i != dim]
+        if other:
+            span = bounds[other, 1] - bounds[other, 0]
+            close = np.all(np.abs(X[:, other] - center[other]) < obs_tol_frac * span, axis=1)
+        else:
+            close = np.ones(len(y), dtype=bool)
+        if close.any():
+            ax.scatter(X[close, dim], y[close], c="black", s=25, zorder=5)
+
+        if window is not None and not gp.noise_at_lower_bound:
+            ax.set_ylim(y_best - window * sigma_n, y_best + window * sigma_n)
+        ax.ticklabel_format(axis="y", useOffset=False)
+        ax.set_title(f"x{dim}", fontsize=10)
+        ax.set_ylabel(ylabel, fontsize=8)
+        ax.tick_params(labelsize=8)
+
+    for ax in axes_flat[n_panels:]:
+        ax.axis("off")
+
+    handles, labels = axes_flat[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="lower center", ncol=3, fontsize=8, frameon=False)
+    snr = np.sqrt(gp.outputscale / gp.noise_level)
+    fig.suptitle(f"Slices through {np.round(center, 3)} | {_noise_note(gp, ylabel)}"
+                 f" | signal/noise {snr:.3g}", fontsize=10)
+    plt.tight_layout(rect=(0, 0.06, 1, 1))
+    return fig
+
+
+def plot_gain_vs_noise(gp, x_next, y_best, ylabel="y", maximize=True, figsize=(8, 2.8)):
+    """
+    Is this week's predicted gain bigger than the noise? Draws the incumbent's
+    measured y and the proposal's prediction on one axis:
+
+    - incumbent: its measured y, with a 95% bar of +/- 1.96 sigma_n, the range
+      a re-measurement of it could return.
+    - proposal: the GP mean at `x_next`, with a 95% bar for the underlying
+      function (sigma_f, thick) and for a new measurement
+      (sqrt(sigma_f^2 + sigma_n^2), thin).
+
+    The title gives the predicted gain in units of the noise std and the
+    probability that the real result beats the incumbent, from the
+    new-measurement distribution. A gain under about one noise std means a
+    single result cannot confirm an improvement, or rule one out.
+
+    Parameters
+    ----------
+    gp : fitted BoTorchGP, the one the proposal came from
+    x_next : array-like, shape (D,)
+    y_best : the incumbent's measured value, in the units the GP was fit on
+        (for function 1, log10|y| of the incumbent).
+    ylabel : label for the value axis.
+
+    Returns
+    -------
+    fig : matplotlib Figure
+    stats : dict with mu, sigma_f, sigma_n, gain, gain_over_noise, p_beat
+    """
+    from scipy.stats import norm
+
+    x_next = np.asarray(x_next, dtype=float).reshape(1, -1)
+    mu, sigma_f = gp.predict(x_next, return_std=True)
+    mu, sigma_f = float(mu[0]), float(sigma_f[0])
+    sigma_n = gp.noise_std
+    sigma_y = np.sqrt(sigma_f ** 2 + sigma_n ** 2)
+    gain = (mu - y_best) if maximize else (y_best - mu)
+    p_beat = float(norm.cdf(gain / sigma_y))
+    stats = {"mu": mu, "sigma_f": sigma_f, "sigma_n": sigma_n, "gain": gain,
+             "gain_over_noise": gain / sigma_n, "p_beat": p_beat}
+
+    fig, ax = plt.subplots(figsize=figsize)
+    ax.errorbar(y_best, 1, xerr=1.96 * sigma_n, fmt="s", color="black",
+                capsize=5, lw=1.5, label="incumbent ± noise")
+    ax.errorbar(mu, 0, xerr=1.96 * sigma_y, fmt="none", ecolor="tab:orange",
+                capsize=5, lw=1.5, label="new measurement")
+    ax.errorbar(mu, 0, xerr=1.96 * sigma_f, fmt="o", color="tab:blue",
+                capsize=0, lw=5, label="underlying function")
+    ax.axvline(y_best, color="black", ls="--", lw=1)
+
+    ax.set_yticks([0, 1], ["proposal\n(predicted)", "incumbent\n(measured)"])
+    ax.set_ylim(-0.7, 1.7)
+    ax.set_xlabel(f"{ylabel}  (bars are 95%)")
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.35), ncol=3, fontsize=8, frameon=False)
+    ax.grid(alpha=0.3, axis="x")
+    ax.ticklabel_format(axis="x", useOffset=False)
+    ax.set_title(f"predicted gain {gain:+.3g} = {gain / sigma_n:+.2f} noise std"
+                 f" | P(result beats incumbent) {p_beat:.0%}\n{_noise_note(gp, ylabel)}",
+                 fontsize=9)
+    plt.tight_layout()
+    return fig, stats
